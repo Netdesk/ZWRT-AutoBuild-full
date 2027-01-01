@@ -1,1 +1,229 @@
+# ZWRT 光猫固件自动构建
+# 默认手动触发构建 zte_f7005tv3 的 full + lite 双变体；可在页面上选择其他机型或全量构建。
+# 项目已停止，故不配置 schedule 定时触发。
+#
+# 每个变体产出 5 个资产（2 个固件镜像 + SHA256SUMS + packages + build-info）；
+# 勾选 publish_release 后，每个机型合并 full + lite 为一个 Release，共 10 个资产。
 
+name: Build ZWRT Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: '目标机型（默认 ZTE ZXHN F7005TV3）'
+        required: true
+        type: choice
+        default: zte_f7005tv3
+        options:
+          - zte_f7005tv3
+          - zte_g7615
+          - zte_g7615v2
+          - all
+      variant:
+        description: '固件变体'
+        required: true
+        type: choice
+        default: both
+        options:
+          - both
+          - full
+          - lite
+      publish_release:
+        description: '构建成功后发布 Release（每机型 full+lite 共 10 个资产）'
+        required: false
+        type: boolean
+        default: false
+      upstream_sha:
+        description: '覆盖上游 fxfall/ZWRT 提交 SHA（留空使用锁定版本）'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zwrt-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: https://github.com/fxfall/ZWRT.git
+  UPSTREAM_BRANCH: next
+  UPSTREAM_SHA: 780d98e20c50f27b3e0e79171797d2314e2309d0
+  OAF_DB_SHA: 17acf74a571f871799a23eaef022290bc9837e4aac4304ddc21806e166b7314d
+  OPENCLASH_CORE_REF: 7152f3a84080daebd7ed35c06760f60c16240021
+  OPENCLASH_CORE_VERSION: alpha-gbc76c13
+  TZ: Asia/Shanghai
+
+jobs:
+  matrix:
+    name: 解析机型矩阵
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      devices: ${{ steps.resolve.outputs.devices }}
+      stamp: ${{ steps.resolve.outputs.stamp }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 生成机型 × 变体矩阵
+        id: resolve
+        env:
+          DEVICE_INPUT: ${{ inputs.device }}
+          VARIANT_INPUT: ${{ inputs.variant }}
+        run: |
+          STAMP="$(date +%y%m%d-%H%M)"
+          export STAMP
+          python3 - <<'PY'
+          import json
+          import os
+
+          ordered = ["zte_g7615", "zte_g7615v2", "zte_f7005tv3"]
+          targets = [
+              line.split("|")[0]
+              for line in open("targets.conf", encoding="utf-8")
+              if line.strip() and not line.lstrip().startswith("#")
+          ]
+          if targets != ordered:
+              raise SystemExit(f"targets.conf 与 workflow 固定排序不一致: {targets}")
+
+          device_input = os.environ["DEVICE_INPUT"]
+          variant_input = os.environ["VARIANT_INPUT"]
+          devices = ordered if device_input == "all" else [device_input]
+          if any(d not in ordered for d in devices):
+              raise SystemExit(f"未知机型: {device_input}")
+          variants = ["full", "lite"] if variant_input == "both" else [variant_input]
+          if any(v not in ("full", "lite") for v in variants):
+              raise SystemExit(f"未知变体: {variant_input}")
+
+          matrix = {"include": [{"device": d, "variant": v} for d in devices for v in variants]}
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fp:
+              fp.write(f"matrix={json.dumps(matrix, separators=(',', ':'))}\n")
+              fp.write(f"devices={' '.join(devices)}\n")
+              fp.write(f"stamp={os.environ['STAMP']}\n")
+          PY
+
+  build:
+    name: 编译 ${{ matrix.device }} / ${{ matrix.variant }}
+    needs: matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.matrix.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ccache clang flex bison g++ gawk gcc-multilib \
+            g++-multilib gettext git libncurses-dev libssl-dev python3 \
+            python3-setuptools rsync swig unzip zlib1g-dev file wget curl
+
+      - name: 配置 ccache 与下载缓存目录
+        run: |
+          mkdir -p "$RUNNER_TEMP/ccache" "$RUNNER_TEMP/dl"
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+          echo "PATH=/usr/lib/ccache:$PATH" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/ccache
+            ${{ runner.temp }}/dl
+          key: zwrt-${{ matrix.device }}-${{ matrix.variant }}-${{ inputs.upstream_sha || env.UPSTREAM_SHA }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-${{ matrix.device }}-${{ matrix.variant }}-${{ inputs.upstream_sha || env.UPSTREAM_SHA }}-
+            zwrt-${{ matrix.device }}-${{ matrix.variant }}-
+            zwrt-${{ matrix.device }}-
+
+      - name: 拉取上游并注入本地资源
+        env:
+          UPSTREAM_SHA_INPUT: ${{ inputs.upstream_sha }}
+          STAMP: ${{ needs.matrix.outputs.stamp }}
+        run: |
+          ./scripts/prepare-source.sh \
+            --config-dir "$GITHUB_WORKSPACE" \
+            --src "$RUNNER_TEMP/zwrt-src" \
+            --device "${{ matrix.device }}" \
+            --variant "${{ matrix.variant }}" \
+            --upstream-repo "$UPSTREAM_REPO" \
+            --upstream-branch "$UPSTREAM_BRANCH" \
+            --upstream-sha "${UPSTREAM_SHA_INPUT:-$UPSTREAM_SHA}" \
+            --oaf-db-sha "$OAF_DB_SHA" \
+            --openclash-core-ref "$OPENCLASH_CORE_REF" \
+            --openclash-core-version "$OPENCLASH_CORE_VERSION" \
+            --stamp "$STAMP" \
+            --meta-out "$RUNNER_TEMP/meta.env"
+
+      - name: 生成并校验 .config
+        run: |
+          ./scripts/apply-config.sh \
+            --config-dir "$GITHUB_WORKSPACE" \
+            --src "$RUNNER_TEMP/zwrt-src" \
+            --device "${{ matrix.device }}" \
+            --variant "${{ matrix.variant }}" \
+            --meta-out "$RUNNER_TEMP/meta.env"
+
+      - name: 编译固件
+        run: |
+          make -C "$RUNNER_TEMP/zwrt-src" \
+            -j"$(( $(nproc) + 1 ))" \
+            DL_DIR="$RUNNER_TEMP/dl" \
+            V=s
+
+      - name: 收集产物与校验 SHA256
+        run: |
+          ./scripts/package-output.sh \
+            --src "$RUNNER_TEMP/zwrt-src" \
+            --artifacts-dir "$RUNNER_TEMP/artifacts-${{ matrix.device }}-${{ matrix.variant }}" \
+            --device "${{ matrix.device }}" \
+            --variant "${{ matrix.variant }}" \
+            --meta-file "$RUNNER_TEMP/meta.env"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-${{ matrix.device }}-${{ matrix.variant }}
+          path: ${{ runner.temp }}/artifacts-${{ matrix.device }}-${{ matrix.variant }}/*
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: 发布 Release
+    needs: [matrix, build]
+    if: ${{ inputs.publish_release }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/all-artifacts
+          pattern: zwrt-*
+
+      - name: 按机型合并 10 个资产并发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAMP: ${{ needs.matrix.outputs.stamp }}
+          DEVICES: ${{ needs.matrix.outputs.devices }}
+        run: |
+          for device in $DEVICES; do
+            tag="${device}-${STAMP}"
+            out="$RUNNER_TEMP/release-${device}"
+            mkdir -p "$out"
+            cp "$RUNNER_TEMP/all-artifacts/zwrt-${device}-"*/* "$out/"
+            count="$(find "$out" -maxdepth 1 -type f | wc -l)"
+            if [ "$count" -ne 10 ]; then
+              echo "::error::${device} 预期 10 个资产，实际 ${count} 个（需同时构建 full 与 lite）"
+              exit 1
+            fi
+            if gh release view "$tag" >/dev/null 2>&1; then
+              gh release upload "$tag" "$out"/* --clobber
+            else
+              gh release create "$tag" "$out"/* --title "$tag" --generate-notes
+            fi
+          done
